@@ -372,8 +372,16 @@ func (r *kubeResources) resolve() {
 	mine := st.targetSeq
 	req := kube.Request{Env: s.Env, Context: s.Context, Namespace: st.namespaces[s.Context]}
 	svc := r.w.app.be.Kube
+	picks := maps.Clone(st.namespaces)
 	go func() {
 		t, err := svc.Target(req)
+		// Picks are kept by the resolved context; a shell that names none
+		// (kubeconfig's current one) is only known after resolving.
+		if err == nil && req.Namespace == "" {
+			if picked := picks[t.Context]; picked != "" && picked != t.Namespace {
+				t, err = svc.Target(kube.Request{Env: s.Env, Context: t.Context, Namespace: picked})
+			}
+		}
 		onMainAsync(func() {
 			if r.closed || mine != st.targetSeq {
 				return

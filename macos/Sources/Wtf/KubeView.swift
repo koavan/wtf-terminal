@@ -258,8 +258,14 @@ final class KubeResources: NSView, SidePaneTab, NSComboBoxDelegate, NSSearchFiel
         let req = Go.kube.Request(env: s.env, context: s.context, namespace: state.namespaces[s.context] ?? "")
         Task {
             do {
-                let t = try await Services.kube.Target(req)
+                var t = try await Services.kube.Target(req)
                 guard mine == state.targetSeq else { return }
+                // Picks are kept by the resolved context; a shell that names
+                // none (kubeconfig's current one) is only known after resolving.
+                if req.namespace.isEmpty, let picked = state.namespaces[t.context], picked != t.namespace {
+                    t = try await Services.kube.Target(Go.kube.Request(env: s.env, context: t.context, namespace: picked))
+                    guard mine == state.targetSeq else { return }
+                }
                 if t.context != state.target?.context || t.namespace != state.target?.namespace { state.clear() }
                 if state.namespacesFor != t.context { state.namespaceList = nil }
                 state.target = t
