@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -47,7 +48,18 @@ func runIntegratedHome(t *testing.T, shell string, home map[string]string, input
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(sess.Close)
+	// Close only hangs up; wait for the shell to exit too. On its way out it
+	// may still write to HOME (zsh saves its history there), and the scratch
+	// directories, cleaned up after this, can't be removed while it does.
+	t.Cleanup(func() {
+		sess.Close()
+		select {
+		case <-sess.Done:
+		case <-time.After(10 * time.Second):
+			ps, _ := exec.Command("ps", "-o", "pid,ppid,pgid,stat,wchan,command", "-g", strconv.Itoa(sess.cmd.Process.Pid)).CombinedOutput()
+			t.Errorf("shell didn't exit after hang-up; its process group:\n%s", ps)
+		}
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
