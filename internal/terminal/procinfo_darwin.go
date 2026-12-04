@@ -16,10 +16,26 @@ static int wtf_proc_cwd(int pid, char *out, int n) {
 import "C"
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"unsafe"
 )
+
+// handoffName is the process name a shell takes on after it starts, when
+// that differs from its own: macOS's /bin/sh is a launcher that, in the same
+// process, becomes the shell /private/var/select/sh links to (bash).
+func handoffName(shell string) string {
+	if filepath.Base(shell) != "sh" {
+		return ""
+	}
+	target, err := os.Readlink("/private/var/select/sh")
+	if err != nil {
+		return ""
+	}
+	return filepath.Base(target)
+}
 
 func processName(pid int) string {
 	buf := make([]byte, 256)

@@ -168,6 +168,29 @@ func TestStreamFlowControl(t *testing.T) {
 	t.Logf("stalled after %d unacked bytes", received)
 }
 
+// macOS's /bin/sh becomes bash a moment after it starts, in the same
+// process. An idle session is still the shell after that.
+func TestSessionInfoAfterShellHandoff(t *testing.T) {
+	sess, _ := startTestSession(t)
+	if sess.handoff == "" {
+		t.Skip("/bin/sh doesn't hand off to another shell here")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for processName(sess.cmd.Process.Pid) != sess.handoff {
+		if time.Now().After(deadline) {
+			t.Fatalf("/bin/sh never became %s", sess.handoff)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	info, err := sess.info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsShell || !info.AtShell || info.Process != "sh" {
+		t.Fatalf("idle info after the hand-off = %+v, want the shell", info)
+	}
+}
+
 func TestSessionInfoAndExit(t *testing.T) {
 	sess, sv := startTestSession(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

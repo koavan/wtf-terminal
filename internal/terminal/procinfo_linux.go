@@ -7,6 +7,11 @@ import (
 	"strings"
 )
 
+// handoffName is the process name a shell takes on after it starts, when
+// that differs from its own. On Linux a shell keeps its name: a symlinked
+// /bin/sh still shows as sh.
+func handoffName(shell string) string { return "" }
+
 func processName(pid int) string {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
 	if err != nil {

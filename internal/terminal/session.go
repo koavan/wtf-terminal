@@ -21,6 +21,9 @@ const readBufSize = 64 * 1024
 type Session struct {
 	ID    string
 	Shell string // base name of the shell binary, e.g. "zsh"
+	// handoff is the name the shell's process takes on after it starts, if
+	// it differs (macOS's /bin/sh becomes bash); see handoffName.
+	handoff string
 
 	cmd *exec.Cmd
 	pty *os.File
@@ -85,12 +88,13 @@ func startSession(id string, opts spawnOptions) (*Session, error) {
 	}
 
 	s := &Session{
-		ID:     id,
-		Shell:  shellBase,
-		cmd:    cmd,
-		pty:    f,
-		Output: make(chan []byte, 256),
-		Done:   make(chan struct{}),
+		ID:      id,
+		Shell:   shellBase,
+		handoff: handoffName(opts.Shell),
+		cmd:     cmd,
+		pty:     f,
+		Output:  make(chan []byte, 256),
+		Done:    make(chan struct{}),
 	}
 	s.size.Store(uint32(opts.Cols)<<16 | uint32(opts.Rows))
 	go s.readLoop()
@@ -253,6 +257,10 @@ func (s *Session) info() (Info, error) {
 	// another name, is a program the shell exec'd.)
 	if Launcher != nil && s.cmd != nil && s.cmd.Process != nil && pid == s.cmd.Process.Pid &&
 		name == filepath.Base(s.cmd.Path) {
+		name = s.Shell
+	}
+	// So is the shell once it has handed off to the program it launches.
+	if s.handoff != "" && name == s.handoff && s.cmd != nil && s.cmd.Process != nil && pid == s.cmd.Process.Pid {
 		name = s.Shell
 	}
 	return Info{
