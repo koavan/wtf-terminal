@@ -22,6 +22,8 @@
 
 Hover an icon for the tab's name and shortcut. Pressing a tab's shortcut again closes the pane. Drag its right edge to resize it; double-click the edge for the default width. The **?** at the bottom of the icons opens this manual at the page for the tab you're on. The wrench above it opens [Command-line tools](#tools): which of kubectl, the AWS CLI, git and OpenSSH the tabs can use, and installing a missing one.
 
+The cup above the wrench (a sun on Linux) is **Keep Awake**, like macOS's `caffeinate`: while it's on, the computer doesn't sleep, nor the screen dim or lock, when idle, so a long build, download or SSH session keeps going. It's for the whole app, so every window's button shows it lit; click it again to turn it off. It's off each time wtf starts, and quitting turns it off.
+
 ## Most tabs follow the focused shell
 
 Files, Kubernetes, Cloud Secrets, Findings, the AWS "in use" marker and History all follow the pane you're typing in: click into another pane or tab and they switch with it.

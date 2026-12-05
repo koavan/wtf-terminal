@@ -26,6 +26,7 @@ let package = Package(
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("Security"),
                 .linkedFramework("Cocoa"),
+                .linkedFramework("IOKit"),
                 .linkedLibrary("resolv"),
             ]
         ),

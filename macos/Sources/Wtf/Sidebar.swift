@@ -58,6 +58,7 @@ final class Sidebar: NSView {
     private(set) var content: SidePaneTab?
     private var shownTab: SidebarTab?
     private let handle = ResizeHandle()
+    private var caffeinate: ToolButton!
 
     init(window: WindowController) {
         owner = window
@@ -84,6 +85,17 @@ final class Sidebar: NSView {
             rail.addArrangedSubview(b)
         }
         addSubview(rail)
+        caffeinate = ToolButton(symbol: "cup.and.saucer", tip: "") { [weak self] in
+            guard let self else { return }
+            let want = !Caffeinate.on
+            Toast.show(Caffeinate.set(want)
+                ? (want ? "Keep Awake on: the Mac won't sleep while idle" : "Keep Awake off")
+                : "macOS didn't allow keeping the Mac awake", in: self)
+        }
+        caffeinate.symbolConfiguration = .init(pointSize: 14, weight: .regular)
+        caffeinateChanged()
+        NotificationCenter.default.addObserver(self, selector: #selector(caffeinateChanged), name: Caffeinate.changed, object: nil)
+        bottom.addArrangedSubview(caffeinate)
         for (symbol, tip, run) in [
             ("wrench.and.screwdriver", "Command-Line Tools: kubectl, AWS CLI, git, OpenSSH", { [weak self] in
                 guard let self else { return }
@@ -153,6 +165,15 @@ final class Sidebar: NSView {
         subviews.first { $0.identifier?.rawValue == "railLine" }?.frame = NSRect(x: railW - 1, y: 4, width: 1, height: bounds.height - 8)
         content?.frame = NSRect(x: railW + 4, y: 0, width: max(0, bounds.width - railW - 4), height: bounds.height)
         handle.frame = NSRect(x: bounds.width - 4, y: 0, width: 8, height: bounds.height)
+    }
+
+    /// The Keep Awake button follows the app-wide state, whichever window changed it.
+    @objc private func caffeinateChanged() {
+        let on = Caffeinate.on
+        caffeinate.image = NSImage(systemSymbolName: on ? "cup.and.saucer.fill" : "cup.and.saucer", accessibilityDescription: nil)
+        caffeinate.toolTip = on ? "Keep Awake is on: click to let the Mac sleep again" : "Keep Awake: stop the Mac sleeping while idle (like caffeinate)"
+        caffeinate.setAccessibilityLabel(on ? "Turn off Keep Awake" : "Turn on Keep Awake")
+        caffeinate.contentTintColor = on ? .controlAccentColor : .secondaryLabelColor
     }
 
     @objc private func railClicked(_ b: NSButton) {

@@ -62,6 +62,7 @@ type sidebar struct {
 	content sidePaneTab
 	holder  *gtk.Box
 	shown   uicore.SidebarTab
+	awake   *gtk.Button
 }
 
 func newSidebar(w *Window) *sidebar {
@@ -90,6 +91,13 @@ func newSidebar(w *Window) *sidebar {
 	spacer := gtk.NewBox(gtk.OrientationVertical, 0)
 	spacer.SetVExpand(true)
 	s.rail.Append(spacer)
+	s.awake = gtk.NewButtonFromIconName("weather-clear-symbolic")
+	s.awake.AddCSSClass("flat")
+	s.awake.AddCSSClass("wtf-rail-button")
+	s.awake.SetFocusOnClick(false)
+	s.awake.ConnectClicked(func() { w.app.toggleKeepAwake(w) })
+	s.showKeepAwake()
+	s.rail.Append(s.awake)
 	for _, b := range []struct {
 		icon, tip string
 		run       func()
@@ -114,6 +122,39 @@ func newSidebar(w *Window) *sidebar {
 	s.root.Append(gtk.NewSeparator(gtk.OrientationVertical))
 	s.root.Append(s.holder)
 	return s
+}
+
+// showKeepAwake makes the Keep Awake button match the app-wide state.
+func (s *sidebar) showKeepAwake() {
+	if s.w.app.keepAwake != 0 {
+		s.awake.SetTooltipText("Keep Awake is on: click to let the computer sleep again")
+		s.awake.AddCSSClass("active")
+	} else {
+		s.awake.SetTooltipText("Keep Awake: stop the computer sleeping or the screen locking while idle (like caffeinate)")
+		s.awake.RemoveCSSClass("active")
+	}
+}
+
+// toggleKeepAwake turns Keep Awake on or off for the whole app, like
+// macOS's caffeinate: while on, the session doesn't go idle or suspend.
+// It isn't saved: it's off at each launch, and quitting ends it.
+func (a *App) toggleKeepAwake(w *Window) {
+	if a.keepAwake != 0 {
+		a.gtk.Uninhibit(a.keepAwake)
+		a.keepAwake = 0
+		w.toast("Keep Awake off")
+	} else if c := a.gtk.Inhibit(nil, gtk.ApplicationInhibitIdle|gtk.ApplicationInhibitSuspend, "Keep Awake is on in wtf"); c != 0 {
+		a.keepAwake = c
+		w.toast("Keep Awake on: the computer won't sleep while idle")
+	} else {
+		w.toast("The desktop didn't allow keeping the computer awake")
+		return
+	}
+	for _, x := range a.windows {
+		if x.sidebar != nil {
+			x.sidebar.showKeepAwake()
+		}
+	}
 }
 
 // update shows the window's chosen tab, making its view if it changed.

@@ -75,6 +75,8 @@ type App struct {
 	// sessions.
 	quitting bool
 	home     string
+	// Keep Awake's inhibit cookie while it's on (0 when off).
+	keepAwake uint
 }
 
 // Main runs the app and returns the exit status.
