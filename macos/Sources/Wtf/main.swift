@@ -131,10 +131,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? await Task.sleep(for: .seconds(0.3))
             snap("api-new-headers")
             w.model.closeActivePane()
-            w.model.openApi(.init(method: "GET", url: "http://127.0.0.1:8766/users.json?page=2&limit=50", headers: [
+            w.model.openApi(.init(method: "GET", url: "http://{{host}}/users.json?page=2&limit=50", headers: [
                 .init(name: "Authorization", value: "Bearer abc.def.ghi"), .init(name: "Accept", value: "application/json"),
                 .init(name: "X-Debug", value: "1", off: true),
-            ]))
+            ], vars: [.init(name: "host", value: "127.0.0.1:8766"), .init(name: "TOKEN", value: "abc")]))
             try? await Task.sleep(for: .seconds(0.8))
             snap("api-empty")
             w.activeApi?.send()
@@ -146,6 +146,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.activeApi?.debugShow(request: 2, response: 1)
             try? await Task.sleep(for: .seconds(0.3))
             snap("api-body-resheaders")
+            w.activeApi?.debugShow(request: 3, response: 2)
+            try? await Task.sleep(for: .seconds(0.3))
+            snap("api-vars-details")
+            w.activeApi?.debugShow(request: 0, response: 0)
+            w.activeApi?.debugFilter(".users[].name")
+            try? await Task.sleep(for: .seconds(0.5))
+            snap("api-filter")
+            w.activeApi?.debugFilter(".nope")
+            try? await Task.sleep(for: .seconds(0.5))
+            snap("api-filter-error")
+            w.activeApi?.debugFilter("")
             w.model.split(.row)
             try? await Task.sleep(for: .seconds(1))
             snap("api-split")

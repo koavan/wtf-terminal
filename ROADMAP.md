@@ -301,9 +301,19 @@ First version:
 - Hide Secrets masks tokens in the response; Authorization values are masked
   until revealed.
 
+Added 2026-12-04 (both apps): **variables** (`{{name}}` in the URL,
+parameters, headers and body, per tab; credential values never saved, a
+header holding only variables is; pasted curl `$TOKEN` becomes `{{TOKEN}}`;
+a missing or empty one stops the request), **Recent Requests** (the last 50
+sent, shared, in `api-history.json` without credentials), a **Details** view
+(timing from httptrace: DNS, connect, TLS, TTFB, download; remote address,
+redirects, TLS version, cipher and the certificate chain with expiry), a
+**JSON filter** (`.items[].name`, run in Go on the kept body), and **Save…**
+(the body as it came, binary too). apiclient: Expand, ForDisk, FilterJSON,
+History, SaveBody, Filter, Forget.
+
 Later: saved requests (a small collapsible side-pane list that opens them in a
-tab), environment variables from the focused shell, history, splitting an API
-tab beside a terminal.
+tab), environment variables from the focused shell.
 
 Built for macOS (2026-10-26): internal/apiclient (Send/Cancel, FormatJSON,
 Curl, ParseCurl — options it can't represent are refused, not dropped);

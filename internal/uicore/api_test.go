@@ -156,3 +156,18 @@ func TestAPITabsDuplicateAndReopen(t *testing.T) {
 		t.Errorf("%d workspace tabs", n)
 	}
 }
+
+func TestAPIParamsKeepVariables(t *testing.T) {
+	u := "https://x.io/a?id={{id}}&q={{ q }}"
+	if got := APIURL(u, APIParams(u)); got != "https://x.io/a?id={{id}}&q={{%20q%20}}" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestAPIIsJSON(t *testing.T) {
+	for ct, want := range map[string]bool{"application/json": true, "Application/JSON; charset=utf-8": true, "application/problem+json": true, "text/html": false, "": false} {
+		if APIIsJSON(ct) != want {
+			t.Errorf("%q: %v", ct, !want)
+		}
+	}
+}

@@ -1,8 +1,8 @@
 import AppKit
 import WtfCore
 
-/// An API pane: a request editor (method, URL, parameters, headers, body)
-/// over its response. It sits in the pane area like a terminal, so tabs,
+/// An API pane: a request editor (method, URL, parameters, headers, body,
+/// variables) over its response. It sits in the pane area like a terminal, so tabs,
 /// splits, groups and moving between windows work the same. Requests go out
 /// only on Send; credentials in headers are masked until revealed and never
 /// saved with the session (Api.forSaving).
@@ -29,17 +29,23 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
     private let sendButton = NSButton(title: "Send", target: nil, action: nil)
     private let more = NSPopUpButton(frame: .zero, pullsDown: true)
     private let split = NSSplitView()
-    private let requestTabs = NSSegmentedControl(labels: ["Params", "Headers", "Body"], trackingMode: .selectOne, target: nil, action: nil)
+    private let requestTabs = NSSegmentedControl(labels: ["Params", "Headers", "Body", "Variables"], trackingMode: .selectOne, target: nil, action: nil)
     private let params = FieldList(masks: false, noun: "Parameter")
     private let headers = FieldList(masks: true, noun: "Header")
+    private let varsPage = NSView()
+    private let vars = FieldList(masks: true, noun: "Variable")
     private let bodyPage = NSView()
     private let body = TextBox(editable: true)
     private let contentType = NSPopUpButton(frame: .zero, pullsDown: true)
     private let status = NSTextField(labelWithString: "")
     private let meta = NSTextField(labelWithString: "")
-    private let responseTabs = NSSegmentedControl(labels: ["Body", "Headers"], trackingMode: .selectOne, target: nil, action: nil)
+    private let responseTabs = NSSegmentedControl(labels: ["Body", "Headers", "Details"], trackingMode: .selectOne, target: nil, action: nil)
     private let pretty = NSSegmentedControl(labels: ["Pretty", "Raw"], trackingMode: .selectOne, target: nil, action: nil)
+    private let filter = NSSearchField()
+    /// The JSON filter's result for the current response, or why it failed.
+    private var filtered: (path: String, text: String, failed: Bool)?
     private let copyButton = NSButton(title: "Copy", target: nil, action: nil)
+    private let saveButton = NSButton(title: "Save…", target: nil, action: nil)
     private let responseText = TextBox(editable: false)
     private let hint = NSTextField(wrappingLabelWithString: "")
     private var lastUrlLength = 0
@@ -52,6 +58,7 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         build()
         load(request)
         showResponse()
+        if !Self.historyLoaded { Self.refreshHistory() }
         Settings.shared.observe(self) { $0.applyTheme() }
         Redaction.shared.observe(self) { $0.showResponse() }
         applyTheme()
@@ -86,7 +93,7 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         more.isBordered = false
         (more.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
         more.menu?.delegate = self
-        more.toolTip = "Copy as curl, Run in Shell, TLS checks…"
+        more.toolTip = "Copy as curl, Run in Shell, TLS checks, Recent Requests…"
 
         let bar = NSStackView(views: [method, url, sendButton, more])
         bar.orientation = .horizontal
@@ -105,6 +112,11 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         requestTabs.controlSize = .small
         params.onChange = { [weak self] in self?.paramsEdited($0) }
         headers.onChange = { [weak self] in self?.headersEdited($0) }
+        vars.onChange = { [weak self] in self?.varsEdited($0) }
+        let varsNote = NSTextField(wrappingLabelWithString: "Write {{name}} in the URL, parameters, headers or body to use a value from here. Copy as curl and Run in Shell fill them in. Values of names like TOKEN or PASSWORD are masked and never saved.")
+        varsNote.font = .systemFont(ofSize: 11)
+        varsNote.textColor = .secondaryLabelColor
+        pin(varsPage, [varsNote, vars], gap: 6)
         body.textView.delegate = self
 
         for t in ["application/json", "text/plain", "application/x-www-form-urlencoded", "application/xml"] {
@@ -129,7 +141,7 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         let requestHead = NSStackView(views: [requestTabs, NSView()])
         requestHead.orientation = .horizontal
         let pages = NSView()
-        for v in [params, headers, bodyPage] { fill(pages, with: v) }
+        for v in [params, headers, bodyPage, varsPage] { fill(pages, with: v) }
         pin(requestPage, [requestHead, pages], gap: 8, insets: NSEdgeInsets(top: 4, left: 12, bottom: 8, right: 12))
 
         // Response: its status line, then the body or the headers.
@@ -147,12 +159,22 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         pretty.action = #selector(responseViewChanged)
         pretty.controlSize = .small
         pretty.toolTip = "JSON indented, or as it came"
-        copyButton.target = self
-        copyButton.action = #selector(copyResponse)
-        copyButton.controlSize = .small
-        copyButton.bezelStyle = .rounded
-        copyButton.font = .systemFont(ofSize: 11)
-        let statusRow = NSStackView(views: [status, meta, NSView(), responseTabs, pretty, copyButton])
+        filter.placeholderString = "Filter: .items[0].name"
+        filter.controlSize = .small
+        filter.font = Viewer.monoFont(11)
+        filter.target = self
+        filter.action = #selector(filterChanged)
+        filter.toolTip = "Show part of the JSON: .key, [0], [-1], [] for every item, [\"a key\"]"
+        filter.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        for (b, action) in [(copyButton, #selector(copyResponse)), (saveButton, #selector(saveResponse))] {
+            b.target = self
+            b.action = action
+            b.controlSize = .small
+            b.bezelStyle = .rounded
+            b.font = .systemFont(ofSize: 11)
+        }
+        saveButton.toolTip = "Save the response body to a file, as it came"
+        let statusRow = NSStackView(views: [status, meta, NSView(), filter, responseTabs, pretty, copyButton, saveButton])
         statusRow.orientation = .horizontal
         statusRow.spacing = 8
         hint.textColor = .secondaryLabelColor
@@ -241,6 +263,7 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         lastUrlLength = r.url.count
         params.set(Api.params(r.url))
         headers.set(r.headers)
+        vars.set(r.vars)
         body.textView.string = r.body
         updateCounts()
     }
@@ -257,6 +280,8 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         requestTabs.setLabel(p > 0 ? "Params (\(p))" : "Params", forSegment: 0)
         requestTabs.setLabel(h > 0 ? "Headers (\(h))" : "Headers", forSegment: 1)
         requestTabs.setLabel(request.body.isEmpty ? "Body" : "Body •", forSegment: 2)
+        let v = request.vars.filter { !$0.off && !$0.name.isEmpty }.count
+        requestTabs.setLabel(v > 0 ? "Variables (\(v))" : "Variables", forSegment: 3)
     }
 
     @objc private func methodChanged() {
@@ -269,6 +294,16 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         params.isHidden = i != 0
         headers.isHidden = i != 1
         bodyPage.isHidden = i != 2
+        varsPage.isHidden = i != 3
+        // Names the request uses but hasn't listed get a row to fill in.
+        if i == 3 {
+            let missing = Api.unlisted(request)
+            if !missing.isEmpty {
+                let fs = request.vars + missing.map { Api.Field(name: $0) }
+                vars.set(fs)
+                varsEdited(fs)
+            }
+        }
     }
 
     func controlTextDidChange(_ note: Notification) {
@@ -304,6 +339,11 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
 
     private func headersEdited(_ fields: [Api.Field]) {
         request.headers = fields
+        edited()
+    }
+
+    private func varsEdited(_ fields: [Api.Field]) {
+        request.vars = fields
         edited()
     }
 
@@ -352,10 +392,11 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
             do {
                 let r = try await Services.apiclient.ParseCurl(text)
                 load(r)
-                requestTabs.selectedSegment = r.body.isEmpty ? (r.headers.isEmpty ? 0 : 1) : 2
+                requestTabs.selectedSegment = !r.vars.isEmpty ? 3 : r.body.isEmpty ? (r.headers.isEmpty ? 0 : 1) : 2
                 requestTabChanged()
                 edited()
-                Toast.show("Filled in from the curl command", in: container)
+                let names = r.vars.map(\.name).joined(separator: ", ")
+                Toast.show(names.isEmpty ? "Filled in from the curl command" : "Filled in from the curl command: fill in \(names) under Variables", in: container)
             } catch {
                 if let fallback {
                     url.stringValue = fallback
@@ -390,7 +431,11 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
             sending = false
             sendButton.title = "Send"
             sendButton.toolTip = "Send the request (⌘↩)"
+            filtered = nil
             showResponse()
+            // The same filter on the new response.
+            if response != nil, !filter.stringValue.isEmpty { filterChanged() }
+            Self.refreshHistory()
         }
     }
 
@@ -401,6 +446,8 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
     /// Stops a request still in flight: the pane is closing.
     func close() {
         if sending { cancel() }
+        let id = flightId
+        Task { try? await Services.apiclient.Forget(id) }
     }
 
     // MARK: Response
@@ -417,7 +464,7 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
             hint.isHidden = false
             hint.stringValue = failure.map { red.text($0) } ?? "Press Send or ⌘↩ to see the response here."
             hint.textColor = failure == nil ? .secondaryLabelColor : .systemRed
-            for c in [responseTabs, pretty, copyButton] as [NSControl] { c.isHidden = true }
+            for c in [responseTabs, pretty, copyButton, saveButton, filter] as [NSControl] { c.isHidden = true }
             return
         }
         status.stringValue = "\(res.status) \(res.statusText)"
@@ -431,29 +478,49 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         if res.truncated { facts.append("cut off at \(Api.size(res.size))") }
         if request.insecure { facts.append("TLS checks off") }
         // Redirected: where the response came from.
-        let asked = request.url.trimmingCharacters(in: .whitespaces)
-        if res.url != asked, res.url != "http://" + asked { facts.append("from " + red.text(res.url)) }
+        if res.timing.redirects > 0 { facts.append("from " + red.text(res.url)) }
         meta.stringValue = facts.joined(separator: " · ")
         meta.toolTip = meta.stringValue
         for c in [responseTabs, copyButton] as [NSControl] { c.isHidden = false }
+        saveButton.isHidden = res.size == 0
         let showingBody = responseTabs.selectedSegment == 0
-        pretty.isHidden = !showingBody || res.pretty.isEmpty
+        // The filter is for JSON bodies; while one is in use, Pretty/Raw has no say.
+        let json = !res.pretty.isEmpty || (Api.isJSON(contentType: res.contentType) && !res.binary)
+        filter.isHidden = !showingBody || !json
+        let filtering = !filter.isHidden && !filter.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
+        pretty.isHidden = !showingBody || res.pretty.isEmpty || filtering
         let text: String
-        if showingBody {
+        var empty = "The response has no body."
+        switch responseTabs.selectedSegment {
+        case 0:
             if res.binary {
                 responseText.isHidden = true
                 hint.isHidden = false
                 hint.textColor = .secondaryLabelColor
-                hint.stringValue = "The response isn't text (\(res.contentType.isEmpty ? "no Content-Type" : res.contentType), \(Api.size(res.size))), so it isn't shown."
+                hint.stringValue = "The response isn't text (\(res.contentType.isEmpty ? "no Content-Type" : res.contentType), \(Api.size(res.size))), so it isn't shown. Save… writes it to a file."
                 copyButton.isHidden = true
                 return
             }
-            text = !res.pretty.isEmpty && pretty.selectedSegment == 0 ? res.pretty : res.body
-        } else {
+            if filtering, let f = filtered {
+                if f.failed {
+                    responseText.isHidden = true
+                    hint.isHidden = false
+                    hint.textColor = .systemRed
+                    hint.stringValue = red.text(f.text)
+                    return
+                }
+                text = f.text
+            } else {
+                text = !res.pretty.isEmpty && pretty.selectedSegment == 0 ? res.pretty : res.body
+            }
+        case 1:
             text = res.headers.map { "\($0.name): \($0.value)" }.joined(separator: "\n")
+        default:
+            text = res.details
+            empty = "No details."
         }
         hint.isHidden = !text.isEmpty
-        hint.stringValue = "The response has no body."
+        hint.stringValue = empty
         hint.textColor = .secondaryLabelColor
         responseText.isHidden = text.isEmpty
         responseText.set(red.text(text))
@@ -464,19 +531,77 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         let text = responseText.textView.string
         guard !text.isEmpty else { return }
         Clipboard.copy(text)
-        Toast.show(responseTabs.selectedSegment == 0 ? "Copied the response body" : "Copied the response headers", in: container)
+        let what = ["the response body", "the response headers", "the details"][min(2, max(0, responseTabs.selectedSegment))]
+        Toast.show("Copied \(what)", in: container)
+    }
+
+    /// Runs the JSON filter on this tab's response (in the backend, which
+    /// keeps the body).
+    @objc private func filterChanged() {
+        let path = filter.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !path.isEmpty, response != nil else {
+            filtered = nil
+            showResponse()
+            return
+        }
+        let id = flightId
+        Task { @MainActor in
+            do {
+                let out = try await Services.apiclient.Filter(id, path)
+                guard filter.stringValue.trimmingCharacters(in: .whitespaces) == path else { return }
+                filtered = (path, out, false)
+            } catch {
+                guard filter.stringValue.trimmingCharacters(in: .whitespaces) == path else { return }
+                filtered = (path, error.localizedDescription, true)
+            }
+            showResponse()
+        }
+    }
+
+    /// Saves the response body, as it came, to a file the user picks.
+    @objc private func saveResponse() {
+        guard let res = response, let window = container.window else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = res.fileName.isEmpty ? "response" : res.fileName
+        panel.canCreateDirectories = true
+        let id = flightId
+        panel.beginSheetModal(for: window) { [weak self] answer in
+            guard answer == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                do {
+                    try await Services.apiclient.SaveBody(id, url.path)
+                    Toast.show("Saved \(Api.size(res.size)) to \(url.lastPathComponent)", in: self.container)
+                } catch {
+                    Toast.show("Couldn't save: \(error.localizedDescription)", in: self.container)
+                }
+            }
+        }
     }
 
     // MARK: More menu
 
     private var sendsCredentials: Bool {
-        request.headers.contains { !$0.off && Api.isSecret($0.name) && !$0.value.isEmpty } || request.url.contains("@")
+        request.headers.contains { !$0.off && Api.isSecret($0.name) && !$0.value.isEmpty }
+            || request.vars.contains { !$0.off && Api.isSecret($0.name) && !$0.value.isEmpty }
+            || request.url.contains("@")
+    }
+
+    /// The request as a curl command, its variables filled in; nil (and a
+    /// toast saying why) when one has no value.
+    private func curl(_ r: Api.Request, multiline: Bool) async -> String? {
+        do {
+            return try await Services.apiclient.Curl(r, multiline)
+        } catch {
+            Toast.show(error.localizedDescription, in: container)
+            return nil
+        }
     }
 
     @objc private func copyCurl() {
         let r = request
         Task { @MainActor in
-            guard let cmd = try? await Services.apiclient.Curl(r, true) else { return }
+            guard let cmd = await curl(r, multiline: true) else { return }
             let shown = Redaction.shared.text(cmd)
             if sendsCredentials, shown == cmd {
                 Clipboard.copySecret(cmd, what: "the curl command", in: container)
@@ -494,7 +619,7 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         }
         let r = request
         Task { @MainActor in
-            guard let cmd = try? await Services.apiclient.Curl(r, false) else { return }
+            guard let cmd = await curl(r, multiline: false) else { return }
             onRunInShell?(cmd)
         }
     }
@@ -516,7 +641,54 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
     @objc private func clearResponse() {
         response = nil
         failure = nil
+        filtered = nil
         showResponse()
+        let id = flightId
+        Task { try? await Services.apiclient.Forget(id) }
+    }
+
+    // MARK: History
+
+    /// The requests sent from any API tab, newest first (shared by every
+    /// tab, so the menu can be built at once).
+    private(set) static var history: [Go.apiclient.Entry] = []
+    private static var historyLoaded = false
+
+    static func refreshHistory() {
+        historyLoaded = true
+        Task { @MainActor in
+            if let h = try? await Services.apiclient.History() { history = h }
+        }
+    }
+
+    /// Loads a request from the history. Variables with no value there (the
+    /// history doesn't keep secret ones) keep this tab's value.
+    @objc private func openRecent(_ item: NSMenuItem) {
+        guard item.tag >= 0, item.tag < Self.history.count else { return }
+        var r = Self.history[item.tag].request
+        let mine = Dictionary(request.vars.map { ($0.name, $0.value) }, uniquingKeysWith: { a, _ in a })
+        r.vars = r.vars.map { v in
+            var v = v
+            if v.value.isEmpty, let have = mine[v.name] { v.value = have }
+            return v
+        }
+        load(r)
+        requestTabs.selectedSegment = Api.unlisted(r).isEmpty && !r.vars.contains(where: { $0.value.isEmpty && !$0.off }) ? requestTabs.selectedSegment : 3
+        requestTabChanged()
+        edited()
+        Toast.show("Loaded \(Redaction.shared.text(Api.title(r)))", in: container)
+    }
+
+    @objc private func clearHistory() {
+        Self.history = []
+        Task { @MainActor in
+            do {
+                try await Services.apiclient.ClearHistory()
+                Toast.show("Cleared the request history", in: container)
+            } catch {
+                Toast.show("Couldn't clear the history: \(error.localizedDescription)", in: container)
+            }
+        }
     }
 
     /// Self-checks: which request and response pages show.
@@ -525,6 +697,11 @@ final class ApiController: NSObject, NSTextFieldDelegate, NSTextViewDelegate, NS
         requestTabChanged()
         responseTabs.selectedSegment = response
         showResponse()
+    }
+
+    func debugFilter(_ path: String) {
+        filter.stringValue = path
+        filterChanged()
     }
 
     var debugSummary: String {
@@ -570,6 +747,44 @@ extension ApiController: NSMenuDelegate {
         menu.addItem(.separator())
         add("Skip TLS Certificate Checks (-k)", #selector(toggleInsecure), on: request.insecure)
         if response != nil || failure != nil { add("Clear Response", #selector(clearResponse)) }
+        menu.addItem(.separator())
+        let recent = NSMenuItem(title: "Recent Requests", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        let red = Redaction.shared
+        let now = Date().timeIntervalSince1970 * 1000
+        for (i, e) in Self.history.enumerated() {
+            let outcome = e.status > 0 ? "\(e.status)" : "failed"
+            let item = NSMenuItem(title: "\(red.text(Api.title(e.request)))   \(outcome) · \(Self.ago(ms: now - Double(e.at)))", action: #selector(openRecent(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            item.toolTip = red.text(e.request.url) + (e.error.isEmpty ? "" : "\n" + red.text(e.error))
+            sub.addItem(item)
+        }
+        if Self.history.isEmpty {
+            let none = NSMenuItem(title: "No requests sent yet", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            sub.addItem(none)
+        } else {
+            sub.addItem(.separator())
+            let clear = NSMenuItem(title: "Clear History", action: #selector(clearHistory), keyEquivalent: "")
+            clear.target = self
+            sub.addItem(clear)
+        }
+        recent.submenu = sub
+        menu.addItem(recent)
+        // Up to date next time (another window may have sent one).
+        Self.refreshHistory()
+    }
+
+    /// "now", "5m", "3h", "2d": how long ago a request was sent.
+    static func ago(ms: Double) -> String {
+        let s = max(0, ms / 1000)
+        switch s {
+        case ..<60: return "now"
+        case ..<3600: return "\(Int(s / 60))m ago"
+        case ..<86400: return "\(Int(s / 3600))h ago"
+        default: return "\(Int(s / 86400))d ago"
+        }
     }
 }
 

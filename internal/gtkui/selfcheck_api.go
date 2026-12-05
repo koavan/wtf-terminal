@@ -18,8 +18,9 @@ import (
 )
 
 // checkAPI (WTF_NATIVE_DEBUG=api): the API tab against a local server —
-// opening one, its lists, masking, sending, curl in and out, saving without
-// credentials, and Run in Shell. Local only.
+// opening one, its lists, masking, sending, the Details view, the JSON
+// filter, variables, history, curl in and out, saving without credentials,
+// and Run in Shell. Local only.
 func (w *Window) checkAPI() {
 	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -132,11 +133,80 @@ func (w *Window) checkAPI() {
 	})
 	check(strings.EqualFold(found, "ada"), "find selects the match (%q)", found)
 
+	// Details: timing and the connection.
+	var details string
+	onMain(func() {
+		a.respDetails.SetActive(true)
+		details = bufferText(a.respView.Buffer())
+	})
+	check(strings.Contains(details, "Waiting (TTFB)") && strings.Contains(details, "Remote address   127.0.0.1:"), "Details shows timing and the connection:\n%s", details)
+	w.shot("api-details")
+
+	// The JSON filter, and its error.
+	var filtered, filterHint string
+	var filterShown bool
+	onMain(func() {
+		a.respBody.SetActive(true)
+		filterShown = a.filter.Visible()
+		a.filter.SetText(".users[].name")
+		a.filterChanged()
+		filtered = bufferText(a.respView.Buffer())
+	})
+	check(filterShown && filtered == "[\n  \"ada\"\n]", "the filter picks .users[].name (%q)", filtered)
+	w.shot("api-filter")
+	onMain(func() {
+		a.filter.SetText(".nope")
+		a.filterChanged()
+		filterHint = a.hint.Text()
+		a.filter.SetText("")
+		a.filterChanged()
+	})
+	check(strings.Contains(filterHint, `no key "nope"`), "a bad filter says why (%q)", filterHint)
+
 	// Saved without the credential.
 	var saved string
 	onMain(func() { saved = w.sessionJSON() })
 	check(strings.Contains(saved, `"api"`) && strings.Contains(saved, "/users?page=2") && !strings.Contains(saved, "abc.def"),
 		"the session keeps the request but not the token")
+
+	// Variables: filled in when sent; the session keeps the header that
+	// uses one, not the secret value.
+	onMain(func() {
+		a.load(apiclient.Request{Method: "GET", URL: "{{base}}/users",
+			Headers: []apiclient.Header{{Name: "Authorization", Value: "Bearer {{TOKEN}}"}},
+			Vars:    []apiclient.Header{{Name: "base", Value: srv.URL}, {Name: "TOKEN", Value: "s3cret-var"}}})
+		a.edited()
+		a.reqStack.SetVisibleChildName("vars")
+		a.res = nil
+		a.sendRequest()
+	})
+	check(waitUntil(5*time.Second, func() bool { return a.res != nil || a.failure != "" }), "a response with variables arrives (%s)", a.failure)
+	var sawAuth, varsTitle string
+	onMain(func() {
+		for _, h := range a.res.Headers {
+			if h.Name == "X-Saw-Auth" {
+				sawAuth = h.Value
+			}
+		}
+		varsTitle = a.reqStack.Page(a.varsPage).Title()
+		saved = w.sessionJSON()
+	})
+	check(sawAuth == "yes" && varsTitle == "Variables (2)", "variables are filled in (%s, %q)", sawAuth, varsTitle)
+	check(strings.Contains(saved, "Bearer {{TOKEN}}") && !strings.Contains(saved, "s3cret-var"), "the session keeps Bearer {{TOKEN}} but not the value")
+	time.Sleep(300 * time.Millisecond) // the switcher's highlight follows
+	w.shot("api-vars")
+	// A missing one is an error, not a request.
+	onMain(func() {
+		a.req.Vars = a.req.Vars[:1]
+		a.res = nil
+		a.sendRequest()
+	})
+	check(waitUntil(5*time.Second, func() bool { return a.failure != "" }), "a missing variable stops the request")
+	check(strings.Contains(a.failure, "{{TOKEN}} isn't set"), "and says which (%q)", a.failure)
+	// Both requests are in the history, newest first.
+	var hist []apiclient.Entry
+	onMain(func() { hist = w.app.be.APIClient.History() })
+	check(len(hist) >= 2 && hist[0].Request.URL == "{{base}}/users", "the history has the requests, newest first (%d)", len(hist))
 
 	// A curl command pasted into the URL field fills in the request.
 	onMain(func() {
@@ -151,7 +221,7 @@ func (w *Window) checkAPI() {
 	check(ok && body == "hi there" && strings.HasSuffix(a.url.Text(), "/echo"), "a pasted curl command fills it in (%s, %q)", method, body)
 	w.shot("api-curl")
 	var curl string
-	onMain(func() { curl = apiclient.Curl(a.req, false) })
+	onMain(func() { curl = a.curl(false) })
 	check(strings.Contains(curl, "--data-raw 'hi there'") && strings.Contains(curl, "-H 'Content-Type: text/plain'"), "Copy as curl: %s", curl)
 
 	// Run in Shell types the command into the tab's idle shell.

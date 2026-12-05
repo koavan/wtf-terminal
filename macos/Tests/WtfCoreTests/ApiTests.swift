@@ -87,3 +87,19 @@ import Testing
     // Workspaces leave API tabs out.
     #expect(w.captureWorkspace().tabs.count == 1)
 }
+
+@Test func apiVariablesOnDisk() {
+    #expect(Api.onlyVariables("Bearer {{TOKEN}}"))
+    #expect(Api.onlyVariables("{{ user }}"))
+    #expect(!Api.onlyVariables("Bearer abc"))
+    #expect(!Api.onlyVariables("{{KEY}}-and-a-secret"))
+    let r = Api.Request(method: "GET", url: "https://{{host}}/a", headers: [
+        .init(name: "Authorization", value: "Bearer {{TOKEN}}"), .init(name: "X-Api-Key", value: "raw"),
+    ], vars: [.init(name: "TOKEN", value: "t"), .init(name: "host", value: "x.io")])
+    let saved = Api.forSaving(r)
+    #expect(saved.headers.map(\.value) == ["Bearer {{TOKEN}}", ""])
+    #expect(saved.vars.map(\.value) == ["", "x.io"])
+    #expect(Api.unlisted(.init(url: "{{a}}/{{host}}", headers: [.init(name: "X", value: "{{b}} {{a}}")], body: "{{c}}", vars: [.init(name: "host")])) == ["a", "c", "b"])
+    // {{variables}} survive editing the parameters.
+    #expect(Api.url("https://x.io/a?id={{id}}", params: Api.params("https://x.io/a?id={{id}}")) == "https://x.io/a?id={{id}}")
+}

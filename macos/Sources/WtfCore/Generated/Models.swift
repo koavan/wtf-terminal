@@ -102,6 +102,42 @@ extension Go.about {
 }
 
 extension Go.apiclient {
+    /// apiclient.Entry
+    public struct Entry: Codable, Equatable, Sendable {
+        public var request: Go.apiclient.Request
+        public var status: Int
+        public var error: String
+        public var millis: Int
+        public var at: Int
+
+        public init(request: Go.apiclient.Request = Go.apiclient.Request(), status: Int = 0, error: String = "", millis: Int = 0, at: Int = 0) {
+            self.request = request
+            self.status = status
+            self.error = error
+            self.millis = millis
+            self.at = at
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case request = "request"
+            case status = "status"
+            case error = "error"
+            case millis = "millis"
+            case at = "at"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.request = (try? c.decodeIfPresent(Go.apiclient.Request.self, forKey: .request)) ?? Go.apiclient.Request()
+            self.status = (try? c.decodeIfPresent(Int.self, forKey: .status)) ?? 0
+            self.error = (try? c.decodeIfPresent(String.self, forKey: .error)) ?? ""
+            self.millis = (try? c.decodeIfPresent(Int.self, forKey: .millis)) ?? 0
+            self.at = (try? c.decodeIfPresent(Int.self, forKey: .at)) ?? 0
+        }
+    }
+}
+
+extension Go.apiclient {
     /// apiclient.Header
     public struct Header: Codable, Equatable, Sendable {
         public var name: String
@@ -137,13 +173,15 @@ extension Go.apiclient {
         public var headers: [Go.apiclient.Header]
         public var body: String
         public var insecure: Bool
+        public var vars: [Go.apiclient.Header]
 
-        public init(method: String = "", url: String = "", headers: [Go.apiclient.Header] = [], body: String = "", insecure: Bool = false) {
+        public init(method: String = "", url: String = "", headers: [Go.apiclient.Header] = [], body: String = "", insecure: Bool = false, vars: [Go.apiclient.Header] = []) {
             self.method = method
             self.url = url
             self.headers = headers
             self.body = body
             self.insecure = insecure
+            self.vars = vars
         }
 
         enum CodingKeys: String, CodingKey {
@@ -152,6 +190,7 @@ extension Go.apiclient {
             case headers = "headers"
             case body = "body"
             case insecure = "insecure"
+            case vars = "vars"
         }
 
         public init(from decoder: Decoder) throws {
@@ -161,6 +200,7 @@ extension Go.apiclient {
             self.headers = (try? c.decodeIfPresent([Go.apiclient.Header].self, forKey: .headers)) ?? []
             self.body = (try? c.decodeIfPresent(String.self, forKey: .body)) ?? ""
             self.insecure = (try? c.decodeIfPresent(Bool.self, forKey: .insecure)) ?? false
+            self.vars = (try? c.decodeIfPresent([Go.apiclient.Header].self, forKey: .vars)) ?? []
         }
     }
 }
@@ -180,8 +220,11 @@ extension Go.apiclient {
         public var size: Int
         public var truncated: Bool
         public var millis: Int
+        public var timing: Go.apiclient.Timing
+        public var details: String
+        public var fileName: String
 
-        public init(status: Int = 0, statusText: String = "", proto: String = "", url: String = "", headers: [Go.apiclient.Header] = [], contentType: String = "", body: String = "", pretty: String = "", binary: Bool = false, size: Int = 0, truncated: Bool = false, millis: Int = 0) {
+        public init(status: Int = 0, statusText: String = "", proto: String = "", url: String = "", headers: [Go.apiclient.Header] = [], contentType: String = "", body: String = "", pretty: String = "", binary: Bool = false, size: Int = 0, truncated: Bool = false, millis: Int = 0, timing: Go.apiclient.Timing = Go.apiclient.Timing(), details: String = "", fileName: String = "") {
             self.status = status
             self.statusText = statusText
             self.proto = proto
@@ -194,6 +237,9 @@ extension Go.apiclient {
             self.size = size
             self.truncated = truncated
             self.millis = millis
+            self.timing = timing
+            self.details = details
+            self.fileName = fileName
         }
 
         enum CodingKeys: String, CodingKey {
@@ -209,6 +255,9 @@ extension Go.apiclient {
             case size = "size"
             case truncated = "truncated"
             case millis = "millis"
+            case timing = "timing"
+            case details = "details"
+            case fileName = "fileName"
         }
 
         public init(from decoder: Decoder) throws {
@@ -225,6 +274,61 @@ extension Go.apiclient {
             self.size = (try? c.decodeIfPresent(Int.self, forKey: .size)) ?? 0
             self.truncated = (try? c.decodeIfPresent(Bool.self, forKey: .truncated)) ?? false
             self.millis = (try? c.decodeIfPresent(Int.self, forKey: .millis)) ?? 0
+            self.timing = (try? c.decodeIfPresent(Go.apiclient.Timing.self, forKey: .timing)) ?? Go.apiclient.Timing()
+            self.details = (try? c.decodeIfPresent(String.self, forKey: .details)) ?? ""
+            self.fileName = (try? c.decodeIfPresent(String.self, forKey: .fileName)) ?? ""
+        }
+    }
+}
+
+extension Go.apiclient {
+    /// apiclient.Timing
+    public struct Timing: Codable, Equatable, Sendable {
+        public var dns: Double
+        public var connect: Double
+        public var tls: Double
+        public var wait: Double
+        public var download: Double
+        public var total: Double
+        public var reused: Bool
+        public var redirects: Int
+        public var remote: String
+
+        public init(dns: Double = 0, connect: Double = 0, tls: Double = 0, wait: Double = 0, download: Double = 0, total: Double = 0, reused: Bool = false, redirects: Int = 0, remote: String = "") {
+            self.dns = dns
+            self.connect = connect
+            self.tls = tls
+            self.wait = wait
+            self.download = download
+            self.total = total
+            self.reused = reused
+            self.redirects = redirects
+            self.remote = remote
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case dns = "dns"
+            case connect = "connect"
+            case tls = "tls"
+            case wait = "wait"
+            case download = "download"
+            case total = "total"
+            case reused = "reused"
+            case redirects = "redirects"
+            case remote = "remote"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.dns = (try? c.decodeIfPresent(Double.self, forKey: .dns)) ?? 0
+            self.connect = (try? c.decodeIfPresent(Double.self, forKey: .connect)) ?? 0
+            self.tls = (try? c.decodeIfPresent(Double.self, forKey: .tls)) ?? 0
+            self.wait = (try? c.decodeIfPresent(Double.self, forKey: .wait)) ?? 0
+            self.download = (try? c.decodeIfPresent(Double.self, forKey: .download)) ?? 0
+            self.total = (try? c.decodeIfPresent(Double.self, forKey: .total)) ?? 0
+            self.reused = (try? c.decodeIfPresent(Bool.self, forKey: .reused)) ?? false
+            self.redirects = (try? c.decodeIfPresent(Int.self, forKey: .redirects)) ?? 0
+            self.remote = (try? c.decodeIfPresent(String.self, forKey: .remote)) ?? ""
         }
     }
 }

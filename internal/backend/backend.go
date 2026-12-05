@@ -109,7 +109,12 @@ func New(version, commit, buildDate, stateDir string) (*Backend, error) {
 	b.Usage = usage.NewService(b.Terminal.ShellPIDs)
 	b.NetConn = netconn.NewService(b.Terminal.ShellPIDs)
 	b.Procs = procs.NewService(b.Terminal.ShellPIDs)
-	b.APIClient = apiclient.NewService()
+	// Self-checks keep the API request history in memory, not the user's file.
+	apiStateDir := stateDir
+	if os.Getenv("WTF_NATIVE_DEBUG") != "" {
+		apiStateDir = ""
+	}
+	b.APIClient = apiclient.NewService(apiStateDir)
 	b.Review = review.NewService(b.Infra)
 	b.Secrets = cloudsecrets.NewService(b.Infra)
 	// Self-checks don't add to (or prune) the user's saved history; the

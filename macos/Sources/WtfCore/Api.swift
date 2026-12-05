@@ -23,18 +23,51 @@ public enum Api {
         return (r.method.isEmpty ? "GET" : r.method.uppercased()) + " " + target
     }
 
-    /// Header names whose values are credentials by definition or by name:
-    /// shown masked, and never written to the saved session.
+    /// Header and variable names whose values are credentials by definition
+    /// or by name: shown masked, and never written to disk.
     public static func isSecret(_ name: String) -> Bool {
         let n = name.lowercased().trimmingCharacters(in: .whitespaces)
         if ["authorization", "proxy-authorization", "cookie", "set-cookie"].contains(n) { return true }
         return ["token", "secret", "password", "api-key", "apikey", "api_key", "session"].contains { n.contains($0) }
     }
 
+    /// A variable reference: {{name}}, spaces allowed inside the braces (as
+    /// %20 too, once a query parameter's been edited). Like apiclient's.
+    static let varRef = try! NSRegularExpression(pattern: #"\{\{(?:\s|%20)*([A-Za-z_][A-Za-z0-9_.-]*)(?:\s|%20)*\}\}"#)
+
+    /// A credential header's value that holds nothing secret itself: just
+    /// variables, perhaps after an auth scheme ("Bearer {{TOKEN}}"). Kept on
+    /// disk; the variables' values are not. Like apiclient.OnlyVariables.
+    public static func onlyVariables(_ value: String) -> Bool {
+        let all = NSRange(value.startIndex..., in: value)
+        guard varRef.firstMatch(in: value, range: all) != nil else { return false }
+        let rest = varRef.stringByReplacingMatches(in: value, range: all, withTemplate: "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return ["", "bearer", "basic", "token", "bot"].contains(rest)
+    }
+
+    /// The names a request refers to ({{name}}) that have no variable yet,
+    /// in order.
+    public static func unlisted(_ r: Request) -> [String] {
+        let have = Set(r.vars.map { $0.name.trimmingCharacters(in: .whitespaces) })
+        var out: [String] = []
+        for text in [r.url, r.body] + r.headers.flatMap({ [$0.name, $0.value] }) {
+            for m in varRef.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                if let range = Range(m.range(at: 1), in: text) {
+                    let n = String(text[range])
+                    if !have.contains(n), !out.contains(n) { out.append(n) }
+                }
+            }
+        }
+        return out
+    }
+
     /// The request as written to the saved session: credentials left out.
+    /// Like apiclient.ForDisk.
     public static func forSaving(_ r: Request) -> Request {
         var r = r
-        r.headers = r.headers.map { isSecret($0.name) ? Field(name: $0.name, value: "", off: $0.off) : $0 }
+        r.headers = r.headers.map { isSecret($0.name) && !onlyVariables($0.value) ? Field(name: $0.name, value: "", off: $0.off) : $0 }
+        r.vars = r.vars.map { isSecret($0.name) ? Field(name: $0.name, value: "", off: $0.off) : $0 }
         return r
     }
 
@@ -68,6 +101,8 @@ public enum Api {
     private static let queryValue: CharacterSet = {
         var s = CharacterSet.urlQueryAllowed
         s.remove(charactersIn: "&=+#?")
+        // Kept as they are, so {{variables}} survive editing the parameters.
+        s.insert(charactersIn: "{}")
         return s
     }()
 

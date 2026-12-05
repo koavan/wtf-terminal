@@ -95,8 +95,10 @@ var shortWithValue = "XHdubAeoFmwcDTExrK"
 
 // ParseCurl reads a curl command, as copied from docs or a browser's
 // "Copy as cURL". Options it can't represent are an error, never dropped.
+// Shell variables ($TOKEN, ${TOKEN}) become {{TOKEN}}, listed in Vars
+// with no value, to fill in.
 func ParseCurl(command string) (Request, error) {
-	words, err := shellWords(command)
+	words, vars, err := shellWords(command)
 	if err != nil {
 		return Request{}, err
 	}
@@ -243,6 +245,9 @@ func ParseCurl(command string) (Request, error) {
 			if !strings.Contains(v, ":") {
 				return Request{}, errors.New("-u without a password asks for one: include it as user:password")
 			}
+			if varRef.MatchString(v) {
+				return Request{}, errors.New("-u with shell variables can't be filled in: replace them, or send an Authorization header instead")
+			}
 			r.Headers = append(r.Headers, Header{Name: "Authorization", Value: "Basic " + base64.StdEncoding.EncodeToString([]byte(v))})
 		case name == "-A" || name == "--user-agent":
 			v, err := next()
@@ -327,6 +332,9 @@ func ParseCurl(command string) (Request, error) {
 	default:
 		r.Method = "GET"
 	}
+	for _, n := range vars {
+		r.Vars = append(r.Vars, Header{Name: n})
+	}
 	return r, nil
 }
 
@@ -367,13 +375,49 @@ func urlencodeData(v string) (string, error) {
 }
 
 // shellWords splits a command line as sh would: quotes, backslashes and
-// line continuations, plus bash's $'…'. No variables or substitutions.
-func shellWords(s string) ([]string, error) {
+// line continuations, plus bash's $'…'. Variables outside single quotes
+// ($NAME, ${NAME}) become {{NAME}}, and their names are returned in order;
+// other expansions are refused.
+func shellWords(s string) ([]string, []string, error) {
 	var (
 		words []string
+		vars  []string
 		cur   strings.Builder
 		in    bool
 	)
+	seen := map[string]bool{}
+	// variable reads $NAME or ${NAME} at rs[i] ('$') into cur; it returns
+	// the index of its last rune, or -1 when what follows isn't a name.
+	variable := func(rs []rune, i int) (int, error) {
+		j, braced := i+1, false
+		if j < len(rs) && rs[j] == '{' {
+			braced = true
+			j++
+		}
+		k := j
+		for k < len(rs) && (rs[k] == '_' || rs[k] >= 'a' && rs[k] <= 'z' || rs[k] >= 'A' && rs[k] <= 'Z' || k > j && rs[k] >= '0' && rs[k] <= '9') {
+			k++
+		}
+		if k == j {
+			if braced {
+				return 0, errors.New("only $NAME and ${NAME} variables can be pasted")
+			}
+			return -1, nil
+		}
+		name := string(rs[j:k])
+		if braced {
+			if k >= len(rs) || rs[k] != '}' {
+				return 0, fmt.Errorf("${%s…} can't be pasted: only $NAME and ${NAME} variables", name)
+			}
+			k++
+		}
+		cur.WriteString("{{" + name + "}}")
+		if !seen[name] {
+			seen[name] = true
+			vars = append(vars, name)
+		}
+		return k - 1, nil
+	}
 	end := func() {
 		if in {
 			words = append(words, cur.String())
@@ -406,7 +450,7 @@ func shellWords(s string) ([]string, error) {
 				j++
 			}
 			if j >= len(rs) {
-				return nil, errors.New("a quote (') isn't closed")
+				return nil, nil, errors.New("a quote (') isn't closed")
 			}
 			cur.WriteString(string(rs[i+1 : j]))
 			in = true
@@ -421,10 +465,26 @@ func shellWords(s string) ([]string, error) {
 					}
 					continue
 				}
+				if rs[j] == '$' {
+					if j+1 < len(rs) && rs[j+1] == '(' || rs[j] == '`' {
+						return nil, nil, errors.New("only a single curl command can be pasted (found \"$(\")")
+					}
+					end, err := variable(rs, j)
+					if err != nil {
+						return nil, nil, err
+					}
+					if end >= 0 {
+						j = end
+						continue
+					}
+				}
+				if rs[j] == '`' {
+					return nil, nil, errors.New("only a single curl command can be pasted (found \"`\")")
+				}
 				cur.WriteRune(rs[j])
 			}
 			if j >= len(rs) {
-				return nil, errors.New(`a quote (") isn't closed`)
+				return nil, nil, errors.New(`a quote (") isn't closed`)
 			}
 			in = true
 			i = j
@@ -448,17 +508,28 @@ func shellWords(s string) ([]string, error) {
 				cur.WriteRune(rs[j])
 			}
 			if j >= len(rs) {
-				return nil, errors.New("a quote ($') isn't closed")
+				return nil, nil, errors.New("a quote ($') isn't closed")
 			}
 			in = true
 			i = j
 		case c == '|' || c == ';' || c == '&' || c == '>' || c == '<' || c == '`' || c == '$' && i+1 < len(rs) && rs[i+1] == '(':
-			return nil, fmt.Errorf("only a single curl command can be pasted (found %q)", string(c))
+			return nil, nil, fmt.Errorf("only a single curl command can be pasted (found %q)", string(c))
+		case c == '$':
+			end, err := variable(rs, i)
+			if err != nil {
+				return nil, nil, err
+			}
+			if end < 0 {
+				cur.WriteRune(c)
+			} else {
+				i = end
+			}
+			in = true
 		default:
 			cur.WriteRune(c)
 			in = true
 		}
 	}
 	end()
-	return words, nil
+	return words, vars, nil
 }

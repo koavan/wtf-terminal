@@ -52,35 +52,13 @@ func APITitle(r *apiclient.Request) string {
 	return m + " " + target
 }
 
-// APIIsSecret: header names whose values are credentials by definition or
-// by name, shown masked and never written to the saved session.
-func APIIsSecret(name string) bool {
-	n := strings.ToLower(strings.TrimSpace(name))
-	switch n {
-	case "authorization", "proxy-authorization", "cookie", "set-cookie":
-		return true
-	}
-	for _, w := range []string{"token", "secret", "password", "api-key", "apikey", "api_key", "session"} {
-		if strings.Contains(n, w) {
-			return true
-		}
-	}
-	return false
-}
+// APIIsSecret: header and variable names whose values are credentials by
+// definition or by name, shown masked and never written to disk.
+func APIIsSecret(name string) bool { return apiclient.IsSecret(name) }
 
 // APIForSaving is the request as written to the saved session: credentials
-// left out.
-func APIForSaving(r apiclient.Request) apiclient.Request {
-	hs := make([]apiclient.Header, len(r.Headers))
-	for i, h := range r.Headers {
-		if APIIsSecret(h.Name) {
-			h.Value = ""
-		}
-		hs[i] = h
-	}
-	r.Headers = hs
-	return r
-}
+// left out (apiclient.ForDisk).
+func APIForSaving(r apiclient.Request) apiclient.Request { return apiclient.ForDisk(r) }
 
 // splitURL is the URL before its "?", the query, and the fragment.
 func splitURL(u string) (base string, query *string, fragment *string) {
@@ -147,7 +125,8 @@ func APIURL(u string, params []apiclient.Header) string {
 // queryEscape keeps what a query may hold as it is (as Foundation's
 // urlQueryAllowed less &=+#?), and escapes the rest.
 func queryEscape(s string) string {
-	const keep = "-._~!$'()*,;:@/"
+	// { and } too, so {{variables}} survive editing the parameters.
+	const keep = "-._~!$'()*,;:@/{}"
 	var b strings.Builder
 	for _, c := range []byte(s) {
 		switch {
@@ -185,4 +164,11 @@ func APIDuration(ms int64) string {
 		return fmt.Sprintf("%d ms", ms)
 	}
 	return fmt.Sprintf("%.1f s", float64(ms)/1000)
+}
+
+// APIIsJSON says a body labelled with this content type is JSON.
+func APIIsJSON(contentType string) bool {
+	t, _, _ := strings.Cut(contentType, ";")
+	t = strings.ToLower(strings.TrimSpace(t))
+	return t == "application/json" || strings.HasSuffix(t, "+json")
 }

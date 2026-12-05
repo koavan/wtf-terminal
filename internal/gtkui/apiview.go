@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	coreglib "github.com/diamondburned/gotk4/pkg/core/glib"
 	"github.com/diamondburned/gotk4/pkg/gio/v2"
@@ -17,8 +18,8 @@ import (
 	"github.com/dayanraj/wtf/internal/uicore"
 )
 
-// An API pane: a request editor (method, URL, parameters, headers, body)
-// over its response. It sits in the tab page like a terminal, so tabs,
+// An API pane: a request editor (method, URL, parameters, headers, body,
+// variables) over its response. It sits in the tab page like a terminal, so tabs,
 // splits, groups and moving between windows work the same. Requests go out
 // only on Send; credential header values are masked until revealed and
 // never saved with the session (uicore.APIForSaving). Like the macOS app's
@@ -38,6 +39,8 @@ func init() {
 .wtf-api-meta { opacity: 0.65; font-size: 0.92em; }
 .wtf-api-hint { opacity: 0.6; margin-top: 28px; }
 .wtf-api-hint.fail { color: @error_color; opacity: 1; }
+.wtf-api-note { opacity: 0.65; font-size: 0.9em; }
+.wtf-api-filter { font-family: monospace; min-width: 180px; }
 `)
 }
 
@@ -58,29 +61,42 @@ type apiPane struct {
 	placed     bool
 	unobserve  func()
 
-	methods      *gtk.StringList
-	method       *gtk.DropDown
-	url          *gtk.Entry
-	send         *gtk.Button
-	reqStack     *gtk.Stack
-	params       *fieldList
-	headers      *fieldList
-	body         *gtk.TextView
-	bodyPage     *gtk.Box
-	paned        *gtk.Paned
-	status       *gtk.Label
-	meta         *gtk.Label
-	respKind     *gtk.Box
-	respBody     *gtk.ToggleButton
-	respHeaders  *gtk.ToggleButton
-	raw          *gtk.ToggleButton
+	methods     *gtk.StringList
+	method      *gtk.DropDown
+	url         *gtk.Entry
+	send        *gtk.Button
+	reqStack    *gtk.Stack
+	params      *fieldList
+	headers     *fieldList
+	vars        *fieldList
+	varsPage    *gtk.Box
+	body        *gtk.TextView
+	bodyPage    *gtk.Box
+	paned       *gtk.Paned
+	status      *gtk.Label
+	meta        *gtk.Label
+	respKind    *gtk.Box
+	respBody    *gtk.ToggleButton
+	respHeaders *gtk.ToggleButton
+	respDetails *gtk.ToggleButton
+	raw         *gtk.ToggleButton
+	filter      *gtk.SearchEntry
+	// The JSON filter's result for the current response, or why it failed.
+	filtered     *apiFiltered
 	copyResponse *gtk.Button
+	saveResponse *gtk.Button
+	more         *gtk.MenuButton
 	respScroll   *gtk.ScrolledWindow
 	respView     *gtk.TextView
 	hint         *gtk.Label
 	findBar      *gtk.Revealer
 	findEntry    *gtk.SearchEntry
 	insecure     *gio.SimpleAction
+}
+
+type apiFiltered struct {
+	path, text string
+	failed     bool
 }
 
 var apiFlights int
@@ -126,8 +142,12 @@ func (a *apiPane) build() {
 	more := gtk.NewMenuButton()
 	more.SetIconName("view-more-symbolic")
 	more.AddCSSClass("flat")
-	more.SetTooltipText("Copy as curl, Run in Shell, TLS checks…")
+	more.SetTooltipText("Copy as curl, Run in Shell, TLS checks, Recent Requests…")
+	a.more = more
+	a.moreActions()
 	more.SetMenuModel(a.moreMenu())
+	// Rebuilt as it opens, so Recent Requests is up to date.
+	more.SetCreatePopupFunc(func(m *gtk.MenuButton) { m.SetMenuModel(a.moreMenu()) })
 	bar := gtk.NewBox(gtk.OrientationHorizontal, 8)
 	bar.Append(a.method)
 	bar.Append(a.url)
@@ -138,6 +158,14 @@ func (a *apiPane) build() {
 	// Request: parameters, headers or the body.
 	a.params = newFieldList("Parameter", false, a.paramsEdited)
 	a.headers = newFieldList("Header", true, a.headersEdited)
+	a.vars = newFieldList("Variable", true, a.varsEdited)
+	varsNote := gtk.NewLabel("Write {{name}} in the URL, parameters, headers or body to use a value from here. Copy as curl and Run in Shell fill them in. Values of names like TOKEN or PASSWORD are masked and never saved.")
+	varsNote.AddCSSClass("wtf-api-note")
+	varsNote.SetWrap(true)
+	varsNote.SetXAlign(0)
+	a.varsPage = gtk.NewBox(gtk.OrientationVertical, 6)
+	a.varsPage.Append(varsNote)
+	a.varsPage.Append(a.vars.root)
 	a.body = gtk.NewTextView()
 	a.body.AddCSSClass("wtf-api-mono")
 	a.body.SetMonospace(true)
@@ -186,6 +214,21 @@ func (a *apiPane) build() {
 	a.reqStack.AddTitled(a.params.root, "params", "Params")
 	a.reqStack.AddTitled(a.headers.root, "headers", "Headers")
 	a.reqStack.AddTitled(a.bodyPage, "body", "Body")
+	a.reqStack.AddTitled(a.varsPage, "vars", "Variables")
+	// Names the request uses but hasn't listed get a row to fill in.
+	a.reqStack.NotifyProperty("visible-child-name", func() {
+		if a.reqStack.VisibleChildName() != "vars" {
+			return
+		}
+		if missing := apiclient.Unlisted(a.req); len(missing) > 0 {
+			fs := append([]apiclient.Header(nil), a.req.Vars...)
+			for _, n := range missing {
+				fs = append(fs, apiclient.Header{Name: n})
+			}
+			a.vars.set(fs)
+			a.varsEdited(fs)
+		}
+	})
 	switcher := gtk.NewStackSwitcher()
 	switcher.SetStack(a.reqStack)
 	switcher.SetHAlign(gtk.AlignStart)
@@ -205,23 +248,39 @@ func (a *apiPane) build() {
 	a.respBody = gtk.NewToggleButtonWithLabel("Body")
 	a.respHeaders = gtk.NewToggleButtonWithLabel("Headers")
 	a.respHeaders.SetGroup(a.respBody)
+	a.respDetails = gtk.NewToggleButtonWithLabel("Details")
+	a.respDetails.SetGroup(a.respBody)
+	a.respDetails.SetTooltipText("Where the time went, the connection and its TLS certificate")
 	a.respBody.SetActive(true)
 	a.respBody.ConnectToggled(a.showResponse)
+	a.respDetails.ConnectToggled(a.showResponse)
 	a.respKind = gtk.NewBox(gtk.OrientationHorizontal, 0)
 	a.respKind.AddCSSClass("linked")
 	a.respKind.Append(a.respBody)
 	a.respKind.Append(a.respHeaders)
+	a.respKind.Append(a.respDetails)
+	a.filter = gtk.NewSearchEntry()
+	a.filter.AddCSSClass("wtf-api-filter")
+	a.filter.SetPlaceholderText("Filter: .items[0].name")
+	a.filter.SetTooltipText(`Show part of the JSON: .key, [0], [-1], [] for every item, ["a key"]`)
+	a.filter.SetSearchDelay(250)
+	a.filter.ConnectSearchChanged(a.filterChanged)
 	a.raw = gtk.NewToggleButtonWithLabel("Raw")
 	a.raw.SetTooltipText("Show JSON as it came, not indented")
 	a.raw.ConnectToggled(a.showResponse)
 	a.copyResponse = gtk.NewButtonWithLabel("Copy")
 	a.copyResponse.ConnectClicked(a.copyShown)
+	a.saveResponse = gtk.NewButtonWithLabel("Save…")
+	a.saveResponse.SetTooltipText("Save the response body to a file, as it came")
+	a.saveResponse.ConnectClicked(a.saveBody)
 	statusRow := gtk.NewBox(gtk.OrientationHorizontal, 8)
 	statusRow.Append(a.status)
 	statusRow.Append(a.meta)
+	statusRow.Append(a.filter)
 	statusRow.Append(a.respKind)
 	statusRow.Append(a.raw)
 	statusRow.Append(a.copyResponse)
+	statusRow.Append(a.saveResponse)
 
 	a.findEntry = gtk.NewSearchEntry()
 	a.findEntry.SetHExpand(true)
@@ -284,7 +343,8 @@ func (a *apiPane) build() {
 	a.root.AddController(focus)
 }
 
-func (a *apiPane) moreMenu() *gio.MenuModel {
+// moreActions are the ⋯ menu's actions, made once.
+func (a *apiPane) moreActions() {
 	group := gio.NewSimpleActionGroup()
 	add := func(name string, run func()) {
 		act := gio.NewSimpleAction(name, nil)
@@ -295,11 +355,18 @@ func (a *apiPane) moreMenu() *gio.MenuModel {
 	add("run-shell", a.runInShell)
 	add("paste-curl", a.pasteCurl)
 	add("clear", a.clearResponse)
+	add("clear-history", a.clearHistory)
 	a.insecure = gio.NewSimpleActionStateful("insecure", nil, glib.NewVariantBoolean(false))
 	a.insecure.ConnectActivate(func(*glib.Variant) { a.toggleInsecure() })
 	group.AddAction(a.insecure)
+	recent := gio.NewSimpleAction("recent", glib.NewVariantType("i"))
+	recent.ConnectActivate(func(v *glib.Variant) { a.openRecent(int(v.Int32())) })
+	group.AddAction(recent)
 	a.root.InsertActionGroup("api", group)
+}
 
+// moreMenu is the ⋯ menu, with the request history as it is now.
+func (a *apiPane) moreMenu() *gio.MenuModel {
 	m := gio.NewMenu()
 	curl := gio.NewMenu()
 	curl.Append("Copy as curl", "api.copy-curl")
@@ -310,7 +377,89 @@ func (a *apiPane) moreMenu() *gio.MenuModel {
 	other.Append("Skip TLS Certificate Checks (-k)", "api.insecure")
 	other.Append("Clear Response", "api.clear")
 	m.AppendSection("", other)
+	recent := gio.NewMenu()
+	entries := gio.NewMenu()
+	s := a.w.app.settings
+	now := time.Now().UnixMilli()
+	history := a.w.app.be.APIClient.History()
+	for i, e := range history {
+		outcome := "failed"
+		if e.Status > 0 {
+			outcome = fmt.Sprint(e.Status)
+		}
+		r := e.Request
+		item := gio.NewMenuItem(fmt.Sprintf("%s   %s · %s", s.text(uicore.APITitle(&r)), outcome, apiAgo(now-e.At)), "")
+		item.SetActionAndTargetValue("api.recent", glib.NewVariantInt32(int32(i)))
+		entries.AppendItem(item)
+	}
+	if len(history) == 0 {
+		entries.Append("No requests sent yet", "api.none")
+	}
+	recent.AppendSection("", entries)
+	if len(history) > 0 {
+		clear := gio.NewMenu()
+		clear.Append("Clear History", "api.clear-history")
+		recent.AppendSection("", clear)
+	}
+	more := gio.NewMenu()
+	more.AppendSubmenu("Recent Requests", recent)
+	m.AppendSection("", more)
 	return &m.MenuModel
+}
+
+// apiAgo is "now", "5m ago", "3h ago", "2d ago": how long ago a request
+// was sent.
+func apiAgo(ms int64) string {
+	s := max(0, ms/1000)
+	switch {
+	case s < 60:
+		return "now"
+	case s < 3600:
+		return fmt.Sprintf("%dm ago", s/60)
+	case s < 86400:
+		return fmt.Sprintf("%dh ago", s/3600)
+	}
+	return fmt.Sprintf("%dd ago", s/86400)
+}
+
+// openRecent loads a request from the history. Variables with no value
+// there (the history doesn't keep secret ones) keep this tab's value.
+func (a *apiPane) openRecent(i int) {
+	history := a.w.app.be.APIClient.History()
+	if i < 0 || i >= len(history) {
+		return
+	}
+	r := history[i].Request
+	mine := map[string]string{}
+	for _, v := range a.req.Vars {
+		if _, ok := mine[v.Name]; !ok {
+			mine[v.Name] = v.Value
+		}
+	}
+	r.Vars = append([]apiclient.Header(nil), r.Vars...)
+	needs := len(apiclient.Unlisted(r)) > 0
+	for j, v := range r.Vars {
+		if v.Value == "" {
+			r.Vars[j].Value = mine[v.Name]
+		}
+		if r.Vars[j].Value == "" && !v.Off {
+			needs = true
+		}
+	}
+	a.load(r)
+	if needs {
+		a.reqStack.SetVisibleChildName("vars")
+	}
+	a.edited()
+	a.w.toast("Loaded " + a.w.app.settings.text(uicore.APITitle(&r)))
+}
+
+func (a *apiPane) clearHistory() {
+	if err := a.w.app.be.APIClient.ClearHistory(); err != nil {
+		a.w.toast("Couldn't clear the history: " + err.Error())
+		return
+	}
+	a.w.toast("Cleared the request history")
 }
 
 // Request ⇄ views
@@ -339,6 +488,7 @@ func (a *apiPane) load(r apiclient.Request) {
 	a.lastURLLen = len([]rune(r.URL))
 	a.params.set(uicore.APIParams(r.URL))
 	a.headers.set(r.Headers)
+	a.vars.set(r.Vars)
 	a.body.Buffer().SetText(r.Body)
 	a.insecure.SetState(glib.NewVariantBoolean(r.Insecure))
 	a.updateCounts()
@@ -379,6 +529,7 @@ func (a *apiPane) updateCounts() {
 		body = "Body •"
 	}
 	a.reqStack.Page(a.bodyPage).SetTitle(body)
+	a.reqStack.Page(a.varsPage).SetTitle(title("Variables", count(a.req.Vars)))
 }
 
 func (a *apiPane) urlChanged() {
@@ -417,6 +568,11 @@ func (a *apiPane) paramsEdited(fields []apiclient.Header) {
 
 func (a *apiPane) headersEdited(fields []apiclient.Header) {
 	a.req.Headers = fields
+	a.edited()
+}
+
+func (a *apiPane) varsEdited(fields []apiclient.Header) {
+	a.req.Vars = fields
 	a.edited()
 }
 
@@ -472,6 +628,8 @@ func (a *apiPane) importCurl(text, fallback string, restore bool) {
 	coreglib.IdleAdd(func() {
 		a.load(r)
 		switch {
+		case len(r.Vars) > 0:
+			a.reqStack.SetVisibleChildName("vars")
 		case r.Body != "":
 			a.reqStack.SetVisibleChildName("body")
 		case len(r.Headers) > 0:
@@ -480,6 +638,14 @@ func (a *apiPane) importCurl(text, fallback string, restore bool) {
 			a.reqStack.SetVisibleChildName("params")
 		}
 		a.edited()
+		if len(r.Vars) > 0 {
+			names := make([]string, len(r.Vars))
+			for i, v := range r.Vars {
+				names[i] = v.Name
+			}
+			a.w.toast("Filled in from the curl command: fill in " + strings.Join(names, ", ") + " under Variables")
+			return
+		}
 		a.w.toast("Filled in from the curl command")
 	})
 }
@@ -519,7 +685,12 @@ func (a *apiPane) sendRequest() {
 			} else {
 				a.res = &res
 			}
+			a.filtered = nil
 			a.showResponse()
+			// The same filter on the new response.
+			if a.res != nil && strings.TrimSpace(a.filter.Text()) != "" {
+				a.filterChanged()
+			}
 		})
 	}()
 }
@@ -531,6 +702,7 @@ func (a *apiPane) close() {
 	if a.sending {
 		a.cancel()
 	}
+	a.w.app.be.APIClient.Forget(a.flight)
 	if a.unobserve != nil {
 		a.unobserve()
 		a.unobserve = nil
@@ -561,7 +733,9 @@ func (a *apiPane) showResponse() {
 	if res == nil {
 		a.respKind.SetVisible(false)
 		a.raw.SetVisible(false)
+		a.filter.SetVisible(false)
 		a.copyResponse.SetVisible(false)
+		a.saveResponse.SetVisible(false)
 		a.meta.SetText("")
 		a.respScroll.SetVisible(false)
 		a.hint.SetVisible(true)
@@ -599,16 +773,26 @@ func (a *apiPane) showResponse() {
 		facts = append(facts, "TLS checks off")
 	}
 	// Redirected: where the response came from.
-	if asked := strings.TrimSpace(a.req.URL); res.URL != asked && res.URL != "http://"+asked {
+	if res.Timing.Redirects > 0 {
 		facts = append(facts, "from "+s.text(res.URL))
 	}
 	a.meta.SetText(strings.Join(facts, " · "))
 	a.meta.SetTooltipText(a.meta.Text())
 	a.respKind.SetVisible(true)
 	a.copyResponse.SetVisible(true)
+	a.saveResponse.SetVisible(res.Size > 0)
 	setClass(&a.hint.Widget, "")
 	body := a.respBody.Active()
-	a.raw.SetVisible(body && res.Pretty != "")
+	// The filter is for JSON bodies; while one is in use, Raw has no say.
+	json := res.Pretty != "" || (!res.Binary && uicore.APIIsJSON(res.ContentType))
+	a.filter.SetVisible(body && json)
+	filtering := body && json && strings.TrimSpace(a.filter.Text()) != ""
+	a.raw.SetVisible(body && res.Pretty != "" && !filtering)
+	if a.respDetails.Active() {
+		a.hint.SetText("No details.")
+		showText(s.text(res.Details))
+		return
+	}
 	if !body {
 		lines := make([]string, len(res.Headers))
 		for i, h := range res.Headers {
@@ -624,8 +808,18 @@ func (a *apiPane) showResponse() {
 			ct = "no Content-Type"
 		}
 		a.copyResponse.SetVisible(false)
-		a.hint.SetText(fmt.Sprintf("The response isn't text (%s, %s), so it isn't shown.", ct, uicore.APISize(res.Size)))
+		a.hint.SetText(fmt.Sprintf("The response isn't text (%s, %s), so it isn't shown. Save… writes it to a file.", ct, uicore.APISize(res.Size)))
 		showText("")
+		return
+	}
+	if filtering && a.filtered != nil {
+		if a.filtered.failed {
+			a.hint.SetText(s.text(a.filtered.text))
+			setClass(&a.hint.Widget, "fail")
+			showText("")
+			return
+		}
+		showText(s.text(a.filtered.text))
 		return
 	}
 	text := res.Body
@@ -644,11 +838,51 @@ func (a *apiPane) copyShown() {
 		return
 	}
 	a.w.win.Clipboard().SetText(text)
-	if a.respBody.Active() {
+	switch {
+	case a.respBody.Active():
 		a.w.toast("Copied the response body")
-	} else {
+	case a.respDetails.Active():
+		a.w.toast("Copied the details")
+	default:
 		a.w.toast("Copied the response headers")
 	}
+}
+
+// filterChanged runs the JSON filter on this tab's response (in the
+// backend, which keeps the body).
+func (a *apiPane) filterChanged() {
+	path := strings.TrimSpace(a.filter.Text())
+	if path == "" || a.res == nil {
+		a.filtered = nil
+		a.showResponse()
+		return
+	}
+	out, err := a.w.app.be.APIClient.Filter(a.flight, path)
+	if err != nil {
+		a.filtered = &apiFiltered{path: path, text: err.Error(), failed: true}
+	} else {
+		a.filtered = &apiFiltered{path: path, text: out}
+	}
+	a.showResponse()
+}
+
+// saveBody saves the response body, as it came, to a file the user picks.
+func (a *apiPane) saveBody() {
+	res := a.res
+	if res == nil {
+		return
+	}
+	name := res.FileName
+	if name == "" {
+		name = "response"
+	}
+	a.w.saveDialog("Save Response", name, func(path string) {
+		if err := a.w.app.be.APIClient.SaveBody(a.flight, path); err != nil {
+			a.w.toast("Couldn't save: " + err.Error())
+			return
+		}
+		a.w.toast(fmt.Sprintf("Saved %s to %s", uicore.APISize(res.Size), uicore.PrettyPath(path, a.w.app.home)))
+	})
 }
 
 // The ⋯ menu
@@ -659,11 +893,30 @@ func (a *apiPane) sendsCredentials() bool {
 			return true
 		}
 	}
+	for _, v := range a.req.Vars {
+		if !v.Off && v.Value != "" && uicore.APIIsSecret(v.Name) {
+			return true
+		}
+	}
 	return strings.Contains(a.req.URL, "@")
 }
 
+// curl is the request as a curl command, its variables filled in; "" (and
+// a toast saying why) when one has no value.
+func (a *apiPane) curl(multiline bool) string {
+	cmd, err := a.w.app.be.APIClient.Curl(a.req, multiline)
+	if err != nil {
+		a.w.toast(err.Error())
+		return ""
+	}
+	return cmd
+}
+
 func (a *apiPane) copyCurl() {
-	cmd := apiclient.Curl(a.req, true)
+	cmd := a.curl(true)
+	if cmd == "" {
+		return
+	}
 	shown := a.w.app.settings.text(cmd)
 	if a.sendsCredentials() && shown == cmd {
 		a.w.copySecret(cmd, "the curl command")
@@ -678,7 +931,9 @@ func (a *apiPane) runInShell() {
 		a.w.toast("Enter a URL first")
 		return
 	}
-	a.w.runFromAPI(a.id, apiclient.Curl(a.req, false))
+	if cmd := a.curl(false); cmd != "" {
+		a.w.runFromAPI(a.id, cmd)
+	}
 }
 
 func (a *apiPane) pasteCurl() {
@@ -705,7 +960,8 @@ func (a *apiPane) toggleInsecure() {
 }
 
 func (a *apiPane) clearResponse() {
-	a.res, a.failure = nil, ""
+	a.res, a.failure, a.filtered = nil, "", nil
+	a.w.app.be.APIClient.Forget(a.flight)
 	a.showResponse()
 }
 

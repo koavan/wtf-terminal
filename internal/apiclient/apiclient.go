@@ -11,8 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
+	"os"
+	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +48,8 @@ type Request struct {
 	Body    string   `json:"body"`
 	// Skip TLS certificate checks (curl -k).
 	Insecure bool `json:"insecure"`
+	// Values for {{name}} in the URL, headers and body (Expand).
+	Vars []Header `json:"vars"`
 }
 
 // Response is what came back.
@@ -63,6 +69,12 @@ type Response struct {
 	Size      int64  `json:"size"`
 	Truncated bool   `json:"truncated"`
 	Millis    int64  `json:"millis"`
+	// Where the time went, the connection and its TLS, as text for the
+	// Details view (describe).
+	Timing  Timing `json:"timing"`
+	Details string `json:"details"`
+	// A name to save the body under, from the URL and content type.
+	FileName string `json:"fileName"`
 }
 
 type Service struct {
@@ -70,16 +82,29 @@ type Service struct {
 	inFlight map[string]*flight
 	secure   *http.Client
 	insecure *http.Client
+	// Each tab's last response body, for Filter and SaveBody, until Forget.
+	bodies map[string][]byte
+	// The history file ("" keeps it in memory only), and what's in it.
+	historyFile   string
+	history       []Entry
+	historyLoaded bool
 }
 
-func NewService() *Service {
+// NewService keeps the request history in stateDir ("" for memory only).
+func NewService(stateDir string) *Service {
 	secure := http.DefaultTransport.(*http.Transport).Clone()
 	insecure := http.DefaultTransport.(*http.Transport).Clone()
 	insecure.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	file := ""
+	if stateDir != "" {
+		file = filepath.Join(stateDir, "api-history.json")
+	}
 	return &Service{
-		inFlight: map[string]*flight{},
-		secure:   &http.Client{Transport: secure},
-		insecure: &http.Client{Transport: insecure},
+		historyFile: file,
+		bodies:      map[string][]byte{},
+		inFlight:    map[string]*flight{},
+		secure:      &http.Client{Transport: secure},
+		insecure:    &http.Client{Transport: insecure},
 	}
 }
 
@@ -106,12 +131,30 @@ func Target(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// Send makes the request and waits for its response. id names it for Cancel.
-func (s *Service) Send(id string, r Request) (Response, error) {
+// Send makes the request and waits for its response. id names it for
+// Cancel, and the tab's last body for Filter and SaveBody. It's added to the
+// history whether it worked or not, unless the request couldn't be made.
+func (s *Service) Send(id string, template Request) (Response, error) {
+	r, err := Expand(template)
+	if err != nil {
+		return Response{}, err
+	}
 	u, err := Target(r.URL)
 	if err != nil {
 		return Response{}, err
 	}
+	s.mu.Lock()
+	delete(s.bodies, id)
+	s.mu.Unlock()
+	at := time.Now()
+	res, err := s.send(id, r, u)
+	if err == nil || err.Error() != "canceled" {
+		s.remember(template, res, err, at)
+	}
+	return res, err
+}
+
+func (s *Service) send(id string, r Request, u *url.URL) (Response, error) {
 	method := strings.ToUpper(strings.TrimSpace(r.Method))
 	if method == "" {
 		method = http.MethodGet
@@ -161,6 +204,8 @@ func (s *Service) Send(id string, r Request) (Response, error) {
 		client = s.insecure
 	}
 
+	tr := &tracer{}
+	req = req.WithContext(tr.context(ctx))
 	start := time.Now()
 	res, err := client.Do(req)
 	if err != nil {
@@ -174,6 +219,7 @@ func (s *Service) Send(id string, r Request) (Response, error) {
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
+	end := time.Now()
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return Response{}, errors.New("canceled")
@@ -186,7 +232,7 @@ func (s *Service) Send(id string, r Request) (Response, error) {
 		Proto:       res.Proto,
 		URL:         res.Request.URL.String(),
 		ContentType: res.Header.Get("Content-Type"),
-		Millis:      time.Since(start).Milliseconds(),
+		Millis:      end.Sub(start).Milliseconds(),
 	}
 	if len(data) > maxBody {
 		data = data[:maxBody]
@@ -202,7 +248,74 @@ func (s *Service) Send(id string, r Request) (Response, error) {
 	} else {
 		out.Binary = true
 	}
+	out.Timing = tr.timing(start, end)
+	out.Details = describe(out, res, r.Insecure)
+	out.FileName = fileName(res.Request.URL, out.ContentType)
+	s.mu.Lock()
+	s.bodies[id] = data
+	s.mu.Unlock()
 	return out, nil
+}
+
+// Filter picks part of the tab's last response body, when it's JSON, by a
+// path like .items[0].name (FilterJSON).
+func (s *Service) Filter(id, path string) (string, error) {
+	s.mu.Lock()
+	data, ok := s.bodies[id]
+	s.mu.Unlock()
+	if !ok {
+		return "", errors.New("send the request again: the response is gone")
+	}
+	return FilterJSON(data, path)
+}
+
+// SaveBody writes the tab's last response body to a file, as it came.
+func (s *Service) SaveBody(id, file string) error {
+	s.mu.Lock()
+	data, ok := s.bodies[id]
+	s.mu.Unlock()
+	if !ok {
+		return errors.New("send the request again: the response is gone")
+	}
+	return os.WriteFile(file, data, 0o644)
+}
+
+// Forget drops a tab's last response body: the tab closed.
+func (s *Service) Forget(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.bodies, id)
+}
+
+// fileName is a name to save a body under: the URL's last path part, with
+// an extension for its content type when it has none.
+func fileName(u *url.URL, contentType string) string {
+	name := path.Base(u.Path)
+	if name == "/" || name == "." || name == "" {
+		name = "response"
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < ' ' || strings.ContainsRune(`/\:*?"<>|`, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	if path.Ext(name) == "" {
+		mt, _, _ := mime.ParseMediaType(contentType)
+		switch {
+		case mt == "application/json" || strings.HasSuffix(mt, "+json"):
+			name += ".json"
+		case mt == "text/plain":
+			name += ".txt"
+		case mt == "text/html":
+			name += ".html"
+		case mt != "":
+			if exts, _ := mime.ExtensionsByType(mt); len(exts) > 0 {
+				name += exts[0]
+			}
+		}
+	}
+	return name
 }
 
 // Cancel stops a request Send is waiting on.
@@ -227,9 +340,15 @@ func (s *Service) FormatJSON(text string) (string, error) {
 	return buf.String(), nil
 }
 
-// Curl is the request as a curl command; multiline puts each option on its
-// own line.
-func (s *Service) Curl(r Request, multiline bool) string { return Curl(r, multiline) }
+// Curl is the request as a curl command, its variables filled in;
+// multiline puts each option on its own line.
+func (s *Service) Curl(r Request, multiline bool) (string, error) {
+	x, err := Expand(r)
+	if err != nil {
+		return "", err
+	}
+	return Curl(x, multiline), nil
+}
 
 // ParseCurl reads a curl command into a request.
 func (s *Service) ParseCurl(command string) (Request, error) { return ParseCurl(command) }

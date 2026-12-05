@@ -20,7 +20,7 @@ func TestSend(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	s := NewService()
+	s := NewService("")
 	res, err := s.Send("t1", Request{
 		Method: "post", URL: srv.URL + "/x",
 		Headers: []Header{{Name: "X-Token", Value: "abc"}, {Name: "X-Off", Value: "no", Off: true}, {Name: " "}},
@@ -59,7 +59,7 @@ func TestSendBinaryAndErrors(t *testing.T) {
 		w.Write([]byte{0x89, 'P', 'N', 'G', 0, 1})
 	}))
 	defer srv.Close()
-	s := NewService()
+	s := NewService("")
 	res, err := s.Send("b", Request{URL: srv.URL})
 	if err != nil || !res.Binary || res.Body != "" || res.Size != 6 {
 		t.Errorf("binary: %+v %v", res, err)
@@ -81,7 +81,7 @@ func TestCancel(t *testing.T) {
 	}))
 	defer srv.Close()
 	defer close(release)
-	s := NewService()
+	s := NewService("")
 	done := make(chan error, 1)
 	go func() {
 		_, err := s.Send("slow", Request{URL: srv.URL})
@@ -107,7 +107,7 @@ func TestTarget(t *testing.T) {
 }
 
 func TestFormatJSON(t *testing.T) {
-	s := NewService()
+	s := NewService("")
 	out, err := s.FormatJSON(` {"z":1.50,"a":[]} `)
 	if err != nil || out != "{\n  \"z\": 1.50,\n  \"a\": []\n}" {
 		t.Errorf("%q %v", out, err)

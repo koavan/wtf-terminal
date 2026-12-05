@@ -184,9 +184,14 @@ enum Services {
 
     enum apiclient {
         static func Cancel(_ a0: String) async throws { try await Backend.run("apiclient", "Cancel", [a0]) }
+        static func ClearHistory() async throws { try await Backend.run("apiclient", "ClearHistory", []) }
         static func Curl(_ a0: Go.apiclient.Request, _ a1: Bool) async throws -> String { try await Backend.call("apiclient", "Curl", [a0, a1], as: String.self) }
+        static func Filter(_ a0: String, _ a1: String) async throws -> String { try await Backend.call("apiclient", "Filter", [a0, a1], as: String.self) }
+        static func Forget(_ a0: String) async throws { try await Backend.run("apiclient", "Forget", [a0]) }
         static func FormatJSON(_ a0: String) async throws -> String { try await Backend.call("apiclient", "FormatJSON", [a0], as: String.self) }
+        static func History() async throws -> [Go.apiclient.Entry] { try await Backend.call("apiclient", "History", [], as: [Go.apiclient.Entry].self) }
         static func ParseCurl(_ a0: String) async throws -> Go.apiclient.Request { try await Backend.call("apiclient", "ParseCurl", [a0], as: Go.apiclient.Request.self) }
+        static func SaveBody(_ a0: String, _ a1: String) async throws { try await Backend.run("apiclient", "SaveBody", [a0, a1]) }
         static func Send(_ a0: String, _ a1: Go.apiclient.Request) async throws -> Go.apiclient.Response { try await Backend.call("apiclient", "Send", [a0, a1], as: Go.apiclient.Response.self) }
     }
 
